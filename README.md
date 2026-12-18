@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/36549042/README.md)
 **Horizon Bridge**
 
 Мне хотелось попробовать Minecraft на Rust в одиночном мире,
