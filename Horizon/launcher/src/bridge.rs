@@ -1,6 +1,6 @@
 use super::*;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 enum Event {
@@ -14,6 +14,14 @@ pub(super) struct Bridge {
     selected: String,
     status: String,
     initial: bool,
+    name: Option<String>,
+    feedback: String,
+    loading: Option<Instant>,
+    stage: u8,
+    greeting: bool,
+    busy_since: Instant,
+    warmers: Vec<Receiver<()>>,
+    queued: bool,
     choices: u8,
     task: Option<Receiver<Event>>,
     until: Option<Instant>,
@@ -26,6 +34,14 @@ impl Default for Bridge {
             selected: instances::DEFAULT.into(),
             status: String::new(),
             initial: true,
+            name: None,
+            feedback: String::new(),
+            loading: None,
+            stage: 0,
+            greeting: true,
+            busy_since: Instant::now(),
+            warmers: Vec::new(),
+            queued: false,
             choices: 0,
             task: None,
             until: None,
@@ -75,18 +91,68 @@ fn helper(args: &[&str]) -> Result<i32, String> {
 }
 
 impl Bridge {
-    pub(super) fn intro(&self) -> bool {
-        self.initial || self.task.is_some() || (!available() && self.choices & 24 == 0)
+    pub(super) fn warm(&mut self, home: PathBuf, old: Vec<String>) {
+        let (tx, rx) = channel();
+        self.warmers.push(rx);
+        std::thread::spawn(move || {
+            let _ = warm_mod(home, old);
+            let _ = tx.send(());
+        });
     }
-    pub fn started(&mut self) {
-        self.open = true;
-        self.status = "Приятной игры :)".into();
-        self.until = Some(Instant::now() + Duration::from_secs(2));
+    pub(super) fn busy(&self) -> bool {
+        self.task.is_some() || self.loading.is_some() || self.until.is_some() || self.queued
+    }
+    pub(super) fn intro(&self) -> bool {
+        self.initial
+            || self.task.is_some()
+            || self.loading.is_some()
+            || self.queued
+            || (!available() && self.choices & 24 == 0)
+    }
+    pub(super) fn started(&mut self) {
+        self.stage = 1;
+        self.status = "Загрузка модов".into();
+    }
+    pub(super) fn stage_line(&mut self, line: &str) -> bool {
+        if self.loading.is_none() {
+            return false;
+        }
+        let (stage, label) = if line.starts_with(perf::GAME_FIRST_FRAME) {
+            self.loading = None;
+            self.until = self.open.then(|| Instant::now() + Duration::from_secs(2));
+            self.status = "Приятной игры :)".into();
+            return true;
+        } else if line.contains("pipelines ready") || line.contains("acquiring the first frame") {
+            (5, "Открываю игру")
+        } else if line.contains("renderer:") || line.contains("resources loaded") {
+            (4, "Настраиваю графику")
+        } else if line.contains("block sprites") || line.contains("load core tables") {
+            (3, "Загружаю блоки и предметы")
+        } else if line.contains("wasm mods loaded")
+            || line.contains("content from")
+            || line.contains("ignoring minecraft:")
+        {
+            (2, "Подготавливаю ресурсы")
+        } else {
+            return false;
+        };
+        if stage > self.stage {
+            self.stage = stage;
+            self.status = label.into();
+        }
+        false
+    }
+    pub(super) fn end_loading(&mut self) {
+        let shown = self.until.take().is_some();
+        if self.loading.take().is_some() || shown {
+            self.open = false;
+        }
     }
     fn job(&mut self, msg: &str, f: impl FnOnce() -> Result<Event, String> + Send + 'static) {
         if self.task.is_some() {
             return;
         }
+        self.busy_since = Instant::now();
         self.status = msg.into();
         let (tx, rx) = channel();
         self.task = Some(rx);
@@ -106,7 +172,11 @@ impl Bridge {
 }
 impl Launcher {
     pub(super) fn open_bridge(&mut self) {
-        if self.client.is_some() || self.starting_client.is_some() || self.bridge.task.is_some() {
+        if self.bridge.busy() {
+            self.bridge.open = true;
+            return;
+        }
+        if self.client.is_some() || self.starting_client.is_some() {
             return;
         }
         let id = self
@@ -129,7 +199,7 @@ impl Launcher {
     fn play_latest(&mut self) {
         if available() {
             match self.run_bridge() {
-                Ok(()) => self.bridge.open = false,
+                Ok(()) => self.bridge.open = true,
                 Err(e) => self.bridge.status = e,
             }
             return;
@@ -147,6 +217,16 @@ impl Launcher {
         });
     }
     pub(super) fn bridge_tick(&mut self, window: &mut Window) {
+        self.bridge
+            .warmers
+            .retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        if self.bridge.queued && self.bridge.warmers.is_empty() {
+            self.bridge.queued = false;
+            if let Err(e) = self.run_bridge() {
+                self.bridge.status = e;
+                self.bridge.open = true;
+            }
+        }
         if self.bridge.initial {
             self.open_bridge();
         }
@@ -164,14 +244,14 @@ impl Launcher {
                 Event::Found(n) => {
                     self.bridge.choices = n;
                     self.bridge.status = if available() || n & 24 != 0 {
-                        "Horizon 26.3"
+                        "Одиночная игра в Minecraft 26.3"
                     } else {
                         "Minecraft 26.3 не найден"
                     }
                     .into();
                 }
                 Event::Ready => match self.run_bridge() {
-                    Ok(()) => self.bridge.open = false,
+                    Ok(()) => self.bridge.open = true,
                     Err(e) => self.bridge.status = e,
                 },
                 Event::Error(e) => self.bridge.status = e,
@@ -183,9 +263,6 @@ impl Launcher {
             self.bridge.until = None;
             window.request_animation_frame();
         }
-        if self.bridge.task.is_some() || self.bridge.until.is_some() {
-            window.request_animation_frame();
-        }
     }
 
     fn run_bridge(&mut self) -> Result<(), String> {
@@ -195,17 +272,22 @@ impl Launcher {
         {
             return Err("Дождитесь завершения предыдущего запуска".into());
         }
+        if !self.bridge.warmers.is_empty() {
+            self.bridge.queued = true;
+            self.bridge.busy_since = Instant::now();
+            self.bridge.status = "Компилирую новые моды".into();
+            return Ok(());
+        }
         let instance = instances::for_launch_id(&self.bridge.selected)?;
         if instance.java.is_some() {
             return Err("Выбери профиль Horizon".into());
         }
-        if !horizon_launcher::native_status::bundles_on(&instance.home).is_empty() {
-            return Err(
-                "Для нативных модов нажмите Build and play в совместимой версии Horizon".into(),
-            );
-        }
         let mut cmd = portable_command(&instance.home)?;
         self.bridge.waiting = true;
+        self.bridge.greeting = false;
+        self.bridge.loading = Some(Instant::now());
+        self.bridge.stage = 0;
+        self.bridge.status = "Проверяю файлы игры".into();
         self.client_vars = instance.vars(cmd.get_program());
         let vars = self.client_vars.clone();
         let launch = instance.launch.clone();
@@ -223,6 +305,12 @@ impl Launcher {
         jar_launch::client(
             cmd,
             move |cmd| {
+                if !horizon_launcher::native_status::bundles_on(&instance.home).is_empty() {
+                    return Err(
+                        "Для нативных модов нажмите Build and play в совместимой версии Horizon"
+                            .into(),
+                    );
+                }
                 instances::apply(cmd, &instance)?;
                 cmd.envs(vars.iter().map(|(k, v)| (k, v)));
                 Ok(())
@@ -249,21 +337,54 @@ impl Launcher {
             .max_w_full()
             .p(px(24.))
             .gap(px(10.))
-            .child(ui::text(13., FontWeight::MEDIUM, ink::QUIET).child("HORIZON BRIDGE"))
+            .child(
+                ui::text(13., FontWeight::MEDIUM, ink::QUIET).child("HORIZON BRIDGE   /   v1.0.1"),
+            )
             .child(ui::text(21., FontWeight::SEMIBOLD, ink::FULL).child(b.status.clone()));
 
-        if b.task.is_none() && b.until.is_none() {
-            if available() || b.choices & 24 != 0 {
+        if b.loading.is_some() || b.task.is_some() || b.queued {
+            let seconds = b.loading.unwrap_or(b.busy_since).elapsed().as_secs();
+            let phase = if b.loading.is_some() {
+                (b.stage as f32 + 1.) / 6.
+            } else {
+                0.5 + 0.35 * (b.busy_since.elapsed().as_secs_f32() * 2.).sin()
+            };
+            card = card
+                .child(ui::bar(phase, ui::look().accent_soft))
+                .child(text(format!(
+                    "Прошло {} мин {} с",
+                    seconds / 60,
+                    seconds % 60
+                )));
+            if b.queued || (b.loading.is_some() && b.stage == 1) {
+                card = card.child(text(
+                    "Первая загрузка новых модов может занять несколько минут"
+                        .into(),
+                ));
+            }
+            card = card.child(ui::quiet("bridge-background", "В меню", 34., &t).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.bridge.open = false;
+                    cx.notify();
+                }),
+            ));
+        } else if b.until.is_none() {
+            if b.greeting {
                 card = card
-                    .child(text("Minecraft на Rust  /  Одиночная игра".into()))
-                    .child(
-                        ui::button("bridge-go".into(), "Играть".into(), Kind::Primary, &t)
-                            .h(px(44.))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.play_latest();
-                                cx.notify();
-                            })),
-                    );
+                    .child(ui::text(17., FontWeight::SEMIBOLD, ink::FULL).child("Привет, это обновление Horizon Bridge"))
+                    .child(text("Horizon Bridge не просит паролей и других данных аккаунта".into()))
+                    .child(text("Исходники выложил на GitHub, ссылки внизу".into()))
+                    .child(text("Приятной игры :)".into()));
+            }
+            if available() || b.choices & 24 != 0 {
+                card = card.child(
+                    ui::button("bridge-go".into(), "Играть".into(), Kind::Primary, &t)
+                        .h(px(44.))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.play_latest();
+                            cx.notify();
+                        })),
+                );
             } else {
                 card = card
                     .child(text(
@@ -280,10 +401,30 @@ impl Launcher {
                         },
                     )));
             }
+            if b.greeting {
+                card = card.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(ui::quiet("bridge-source", "GitHub", 32., &t).on_click(
+                            |_, _, cx| cx.open_url("https://github.com/LinkSyne/horizon-bridge"),
+                        ))
+                        .child(
+                            ui::quiet("bridge-releases", "Обновления", 32., &t).on_click(
+                                |_, _, cx| {
+                                    cx.open_url(
+                                        "https://github.com/LinkSyne/horizon-bridge/releases",
+                                    )
+                                },
+                            ),
+                        ),
+                );
+            }
             card = card.child(
                 ui::quiet("close-bridge", "В меню", 34., &t).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
                         this.bridge.open = false;
+                        this.bridge.greeting = false;
                         cx.notify();
                     },
                 )),
@@ -350,7 +491,7 @@ fn portable_command(home: &std::path::Path) -> Result<std::process::Command, Str
         .args([
             "--developer-single-player",
             "--name",
-            "Player",
+            &nickname(),
             "--resources",
         ])
         .arg(res)
@@ -359,4 +500,194 @@ fn portable_command(home: &std::path::Path) -> Result<std::process::Command, Str
         .arg("--home")
         .arg(home);
     Ok(cmd)
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=16).contains(&name.chars().count())
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn nickname() -> String {
+    std::fs::read_to_string(data().join("nickname.txt"))
+        .ok()
+        .filter(|s| valid_name(s))
+        .unwrap_or_else(|| "Player".into())
+}
+
+impl Launcher {
+    pub(super) fn save_bridge_name(&mut self) {
+        let name = self
+            .servers
+            .value(servers_page::Field::BridgeName)
+            .trim()
+            .to_owned();
+        self.bridge.feedback = if !valid_name(&name) {
+            "Введи от 1 до 16 букв, цифр или знаков _".into()
+        } else if std::fs::create_dir_all(data())
+            .and_then(|_| std::fs::write(data().join("nickname.txt"), &name))
+            .is_err()
+        {
+            "Не удалось сохранить ник".into()
+        } else {
+            self.bridge.name = Some(name.clone());
+            format!("Ник сохранён ({name})")
+        };
+    }
+
+    pub(super) fn bridge_account(&mut self, cx: &mut Context<Self>) -> Div {
+        use crate::glass_ui as ui;
+        use horizon_theme::glass::ink;
+        let field = servers_page::Field::BridgeName;
+        if self.bridge.name.is_none() {
+            let name = nickname();
+            self.servers.text(field).set(name.clone());
+            self.bridge.name = Some(name);
+        }
+        let t = self.theme;
+        let editor = self.field(field, "Ник", 212., cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(16.))
+            .child(ui::text(16., FontWeight::SEMIBOLD, ink::FULL).child("Ник в одиночной игре"))
+            .child(
+                div().flex().items_center().gap(px(8.)).child(editor).child(
+                    ui::button(
+                        "bridge-save-name".into(),
+                        "Сохранить".into(),
+                        Kind::Primary,
+                        &t,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.save_bridge_name();
+                        cx.notify();
+                    })),
+                ),
+            )
+            .child(
+                ui::text(13., FontWeight::NORMAL, ink::BODY)
+                    .child("Новый ник появится при следующем запуске игры"),
+            )
+            .child(ui::text(13., FontWeight::NORMAL, ink::FULL).child(self.bridge.feedback.clone()))
+    }
+}
+
+fn warm_mod(home: PathBuf, previous: Vec<String>) -> Option<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader};
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    let list = horizon_launcher::browser::installed::Installed::load(&home).ok()?;
+    let scratch = tempfile::tempdir().ok()?;
+    let mods = scratch.path().join("horizon-mods");
+    std::fs::create_dir(&mods).ok()?;
+    let mut count = 0;
+    for e in list.entries {
+        if e.verdict.as_deref() != Some("Verified") || previous.contains(&e.checksum) {
+            continue;
+        }
+        let file = std::path::Path::new(&e.file);
+        if file.parent() != Some(std::path::Path::new("horizon-mods"))
+            || file.extension().and_then(|x| x.to_str()) != Some("hmod")
+        {
+            continue;
+        }
+        let input = home.join(file);
+        if std::fs::metadata(&input).ok()?.len() > 128 * 1024 * 1024 {
+            continue;
+        }
+        let bytes = std::fs::read(input).ok()?;
+        if format!("SHA-256:{:x}", Sha256::digest(&bytes)) != e.checksum {
+            continue;
+        }
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).ok()?;
+        if archive.by_name("mod.wasm").is_err() {
+            continue;
+        }
+        std::fs::write(mods.join(file.file_name()?), &bytes).ok()?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let mut cmd = portable_command(scratch.path()).ok()?;
+    let mut child = cmd
+        .args(["--offscreen", "--frames", "1"])
+        .env("HORIZON_NO_AUDIO", "1")
+        .env("HORIZON_TELEMETRY_URL", "off")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(0x08000000 | 0x00004000)
+        .spawn()
+        .ok()?;
+    let (tx, rx) = channel();
+    let pipe = child.stderr.take()?;
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            if line.contains("wasm mods loaded") {
+                let _ = tx.send(());
+                break;
+            }
+        }
+    });
+    let compiled = rx.recv_timeout(Duration::from_secs(180)).is_ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    if !compiled {
+        return None;
+    }
+    let cache = home.join(".horizon-cache/wasm");
+    std::fs::create_dir_all(&cache).ok()?;
+    for item in std::fs::read_dir(scratch.path().join(".horizon-cache/wasm"))
+        .ok()?
+        .flatten()
+    {
+        let path = item.path();
+        if !item.file_type().ok()?.is_file()
+            || path.extension().and_then(|ext| ext.to_str()) != Some("cwasm")
+        {
+            continue;
+        }
+        let dest = cache.join(item.file_name());
+        if !dest.exists() {
+            let mut tmp = tempfile::NamedTempFile::new_in(&cache).ok()?;
+            std::io::copy(&mut std::fs::File::open(path).ok()?, &mut tmp).ok()?;
+            let _ = tmp.persist_noclobber(dest);
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+
+    #[test]
+    fn nickname_rules() {
+        assert!(valid_name("LinkSyne_42"));
+        assert!(valid_name("Игрок"));
+        for invalid in ["", "-arg", "a b", "01234567890123456", "name\n"] {
+            assert!(!valid_name(invalid));
+        }
+    }
+
+    #[test]
+    fn wait_for_first_frame() {
+        let mut b = Bridge::default();
+        b.loading = Some(Instant::now());
+        b.started();
+        assert!(b.until.is_none());
+        assert!(!b.stage_line("Horizon: wasm mods loaded (1)"));
+        assert_eq!(b.stage, 2);
+        assert!(!b.stage_line("Horizon renderer: pipelines ready"));
+        assert!(!b.stage_line("Horizon: content from 1 mod(s)"));
+        assert_eq!(b.stage, 5);
+        assert!(b.stage_line("Horizon: first frame after 3000 ms"));
+        assert!(b.loading.is_none());
+        assert!(b.until.is_some());
+        b.end_loading();
+        assert!(!b.open);
+    }
 }

@@ -354,6 +354,7 @@ impl Render for Launcher {
         if self.pending_consent.is_some() {
             root = root.child(self.native_consent(cx));
         }
+        self.bridge_tick(window);
         let intro = self.bridge.open && self.bridge.intro();
         if !intro && self.welcoming() {
             root = root.child(self.welcome_screen(cx));
@@ -361,7 +362,6 @@ impl Render for Launcher {
             root = root.child(self.consent_screen(cx));
         }
         if self.bridge.open && (intro || (!self.asking_consent() && !self.welcoming())) {
-            self.bridge_tick(window);
             if self.bridge.open && (self.bridge.intro() || !self.asking_consent()) { root = root.child(self.bridge_dialog(cx)); }
         } else if self.asking_owner() {
             root = root.child(self.owner_screen(cx));

@@ -13,9 +13,9 @@ impl Launcher {
         let wide = self.window_width >= crate::glass_home::WIDE;
         // Signed out, "who plays" would only repeat the Microsoft card's call to sign in.
         if self.accounts.selected().is_none() {
-            return div().child(self.glass_microsoft_card(cx).w_full());
+            return self.bridge_account(cx);
         }
-        let left = self.glass_who_plays();
+        let left = div().flex().flex_col().gap(px(10.)).child(self.bridge_account(cx)).child(self.glass_who_plays());
         let right = self.glass_microsoft_card(cx);
         if wide {
             div()

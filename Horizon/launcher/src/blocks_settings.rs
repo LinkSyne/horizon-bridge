@@ -236,6 +236,7 @@ impl Launcher {
                     .flex()
                     .flex_col()
                     .child(group("Account", "user").mt_0())
+                    .child(self.bridge_account(cx))
                     .child(accounts)
                     .child(
                         group("Updates", "reload").relative().child(

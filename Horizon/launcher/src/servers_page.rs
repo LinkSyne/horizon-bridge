@@ -84,6 +84,7 @@ pub(super) enum Field {
     ShopGift,
     /// The Wardrobe's search through what the player owns (`wardrobe_page.rs`).
     WardrobeSearch,
+    BridgeName,
     /// A Java instance's own JVM arguments and window size (the instance sheet's Launch).
     JavaArgs,
     WindowWidth,
@@ -1054,7 +1055,7 @@ impl Launcher {
                         f,
                         Field::InstanceModsFilter
                             | Field::ConsoleSearch
-                            | Field::WardrobeSearch
+                            | Field::WardrobeSearch | Field::BridgeName
                             | Field::Motd
                             | Field::Port
                             | Field::Token
@@ -1111,7 +1112,7 @@ impl Launcher {
                             f,
                             Field::InstanceModsFilter
                                 | Field::ConsoleSearch
-                                | Field::WardrobeSearch
+                                | Field::WardrobeSearch | Field::BridgeName
                                 | Field::AccentHex
                                 | Field::Motd
                                 | Field::Port
@@ -1256,6 +1257,7 @@ impl Launcher {
                 self.save_launch()
             }
             Field::MemoryLimit => self.memory_enter(),
+            Field::BridgeName => self.save_bridge_name(),
             Field::ShopGift => self.shop.find_soon = true,
             Field::ServerName | Field::ServerAddress => self.add_server(),
         }

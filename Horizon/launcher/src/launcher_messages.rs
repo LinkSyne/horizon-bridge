@@ -170,17 +170,18 @@ impl Launcher {
                                 Ok(r) => {
                                     self.client = Some(r);
                                     self.client_run = run.map(|id| (id, Instant::now()));
-                                    if bridge { self.bridge.started(); }
-                                    self.step_aside(cx);
+                                    if bridge { self.bridge.started(); } else { self.step_aside(cx); }
                                 }
                                 Err(e) => {
-                                    self.client_error = Some(e);
+                                    if bridge { self.bridge.end_loading(); }
+                            self.client_error = Some(e);
                                     account::discard_unread_sessions();
                                 }
                             }
                         }
                         // A start that does not happen leaves no session file behind.
                         Err(e) => {
+                            if bridge { self.bridge.end_loading(); }
                             self.client_error = Some(e);
                             account::discard_unread_sessions();
                         }
@@ -514,6 +515,7 @@ impl Launcher {
                 // Old versions log their session; it never reaches the window.
                 Msg::Line(_, line) if line.contains("Session ID is") => {}
                 Msg::Line(job, line) => {
+                    if job == Job::Client && self.bridge.stage_line(&line) { self.step_aside(cx); }
                     if job == Job::Client && line.starts_with(perf::GAME_FIRST_FRAME) {
                         if let Some(pressed) = self.play_pressed.take() {
                             self.perf
@@ -596,6 +598,7 @@ impl Launcher {
                             self.native_look_again(ended.as_deref(), error.as_deref());
                         }
                         Job::Client => {
+                            self.bridge.end_loading();
                             // The exit thread reaped the game; its child keeps the status.
                             let client = self.client.take();
                             let stop_pressed = std::mem::take(&mut self.client_stop_pressed);
@@ -740,6 +743,7 @@ impl Launcher {
         }
         // A start that ended (the game started, or it failed) is on no step.
         self.play_step.settle(self.starting_client.is_some());
+        changed |= self.bridge.busy();
         changed |= self.servers_tick();
         changed |= self.mods_tick(window, cx);
         changed |= self.github_tick();

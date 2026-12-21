@@ -8,7 +8,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         // Unoptimised builds overflow Windows' default 1 MiB main-thread stack while the window
         // builds its first frame (0xC00000FD at start); release builds keep the default.
-        if std::env::var("PROFILE").as_deref() == Ok("debug") {
+        if std::env::var("OPT_LEVEL").as_deref() == Ok("0") {
             println!("cargo:rustc-link-arg-bins=/STACK:16777216");
         }
     }

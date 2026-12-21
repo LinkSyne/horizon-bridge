@@ -989,6 +989,10 @@ impl Launcher {
                     m.busy = None;
                     if let Ok(said) = &result {
                         crate::glass_toast::say(said.clone());
+                        if !modpack && self.client.is_none() && self.starting_client.is_none() {
+                            let old = m.installed.iter().map(|e| e.checksum.clone()).collect();
+                            self.bridge.warm(m.home(), old);
+                        }
                     }
                     m.message = Some(result);
                     m.reload_pending = true;
