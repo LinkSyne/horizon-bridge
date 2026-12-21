@@ -44,6 +44,16 @@ Java уже внутри EXE
 Миры стандартного профиля в `instance\saves`  
 Журнал подготовки в `bridge.log`
 
+**Если сломался instances.json**
+
+При запуске Bridge сохраняет повреждённый файл в папке
+`%LOCALAPPDATA%\Horizon Bridge\launcher-data`
+под именем `instances.corrupt-*.json.bak`
+
+Настройки профилей восстанавливаются из `instances.last-good.json`
+Если рабочей копии ещё нет, Bridge использует стандартные настройки
+Миры и моды остаются на месте
+
 **Как собрать самому**
 
 Понадобятся Rust для Windows x64 MSVC, JDK 25 и Visual Studio

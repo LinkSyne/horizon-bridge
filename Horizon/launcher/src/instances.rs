@@ -294,6 +294,117 @@ struct Store {
     instances: BTreeMap<String, Meta>,
 }
 
+
+const LAST_GOOD: &str = "instances.last-good.json";
+
+fn valid_store(bytes: &[u8]) -> bool {
+    bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+        && serde_json::from_slice::<Store>(bytes).is_ok()
+}
+
+fn replace_store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+fn snapshot(data: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let path = data.join(LAST_GOOD);
+    if !path.is_symlink() && fs::read(&path).as_deref().ok() != Some(bytes) {
+        replace_store(&path, bytes)?;
+    }
+    Ok(())
+}
+
+pub fn recover_instances() -> Result<(), String> {
+    let data = backend::data_dir();
+    let _lock = lock_store(&data)?;
+    repair_file(&data).map_err(|e| format!("{FILE}: {e}"))
+}
+
+fn repair_file(data: &Path) -> std::io::Result<()> {
+    let path = data.join(FILE);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.is_symlink() {
+        return Ok(());
+    }
+    let bytes = fs::read(&path)?;
+    if valid_store(&bytes) {
+        return snapshot(data, &bytes);
+    }
+    let mut copy = tempfile::Builder::new()
+        .prefix("instances.corrupt-")
+        .suffix(".json.bak")
+        .tempfile_in(data)?;
+    copy.write_all(&bytes)?;
+    copy.as_file().sync_all()?;
+    let (_, saved) = copy.keep()?;
+    if fs::read(&saved)? != bytes {
+        return Err(std::io::Error::other("Backup verification failed"));
+    }
+    let good = data.join(LAST_GOOD);
+    let restored = if good.is_symlink() {
+        None
+    } else {
+        match fs::read(&good) {
+            Ok(raw) => Some(raw).filter(|b| valid_store(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        }
+    };
+    if fs::read(&path)? != bytes {
+        return Err(std::io::Error::other("Instance settings changed during recovery"));
+    }
+    replace_store(&path, restored.as_deref().unwrap_or(br#"{"instances":{}}"#))?;
+    eprintln!("Recovered {FILE}, backup {}", saved.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn recover_and_keep_originals() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let path = data.join(FILE);
+        let valid = br#"{ "instances": {} }"#;
+        fs::write(&path, valid).unwrap();
+        repair_file(data).unwrap();
+        assert_eq!(fs::read(data.join(LAST_GOOD)).unwrap(), valid);
+        for bad in [&[0u8; 105][..], b"", b"[1]", b"{", br#"{"instances":null}"#] {
+            fs::write(&path, bad).unwrap();
+            repair_file(data).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), valid);
+            assert!(fs::read_dir(data).unwrap().flatten().any(|f| {
+                f.path().extension().is_some_and(|s| s == "bak")
+                    && fs::read(f.path()).unwrap() == bad
+            }));
+        }
+        repair_file(data).unwrap();
+        assert_eq!(fs::read_dir(data).unwrap().count(), 7);
+    }
+
+    #[test]
+    fn fallback_when_no_valid_snapshot_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        repair_file(data).unwrap();
+        assert!(!data.join(FILE).exists());
+        fs::write(data.join(FILE), b"bad").unwrap();
+        fs::write(data.join(LAST_GOOD), b"bad").unwrap();
+        repair_file(data).unwrap();
+        assert_eq!(fs::read(data.join(FILE)).unwrap(), br#"{"instances":{}}"#);
+    }
+}
+
 impl Store {
     fn load(data: &Path) -> Result<Store, String> {
         let path = data.join(FILE);
@@ -346,9 +457,11 @@ impl Store {
         fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
         // A launcher interrupted during migration must leave either all pins or the old store.
         let write = || -> std::io::Result<()> {
-            let mut pending = tempfile::NamedTempFile::new_in(data)?;
-            pending.write_all(&serde_json::to_vec_pretty(self).unwrap())?;
-            pending.persist(data.join(FILE))?;
+            let bytes = serde_json::to_vec_pretty(self)?;
+            replace_store(&data.join(FILE), &bytes)?;
+            if let Err(e) = snapshot(data, &bytes) {
+                eprintln!("Could not update {LAST_GOOD}: {e}");
+            }
             Ok(())
         };
         write().map_err(|e| format!("{FILE}: {e}"))

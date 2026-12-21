@@ -827,6 +827,9 @@ fn main() {
             std::env::set_var("HORIZON_HOME",dir.join("instance"));
         }
     }
+    if let Err(error) = instances::recover_instances() {
+        eprintln!("{error}");
+    }
     if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--bridge-check")) {
         if let Err(e)=bridge::check(){eprintln!("{e}");std::process::exit(1);}
         return;

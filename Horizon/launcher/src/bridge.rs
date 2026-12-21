@@ -338,7 +338,7 @@ impl Launcher {
             .p(px(24.))
             .gap(px(10.))
             .child(
-                ui::text(13., FontWeight::MEDIUM, ink::QUIET).child("HORIZON BRIDGE   /   v1.0.1"),
+                ui::text(13., FontWeight::MEDIUM, ink::QUIET).child("HORIZON BRIDGE   /   v1.0.2"),
             )
             .child(ui::text(21., FontWeight::SEMIBOLD, ink::FULL).child(b.status.clone()));
 
