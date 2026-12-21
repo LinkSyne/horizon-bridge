@@ -11,8 +11,7 @@
 
 **Как запустить**
 
-Скачай [архив для Windows](https://github.com/LinkSyne/horizon-bridge/releases/latest/download/Horizon-Bridge-Windows.zip), распакуй его
-и запусти `Horizon Bridge.exe`
+[Скачайте .exe](https://github.com/LinkSyne/horizon-bridge/releases/latest/download/Horizon.Bridge.exe)
 
 Если Bridge не нашёл игру, запусти Minecraft Java 26.3 через свой
 лаунчер, дождись главного меню и закрой игру
